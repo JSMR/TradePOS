@@ -1,12 +1,23 @@
 export type StockBalance = {
-  quantityOnHand: number;    // Existencia física total en sede
-  quantityReserved: number;  // Reservado por remisiones o pedidos pendientes
+  quantityOnHand: number;
+  quantityReserved: number;
 };
 
+/**
+ * Calcula el stock disponible para venta o reserva descontando lo reservado
+ * (por ejemplo, en remisiones o pedidos pendientes).
+ */
 export function getAvailableStock(balance: StockBalance): number {
-  return Math.max(0, Number((balance.quantityOnHand - balance.quantityReserved).toFixed(3)));
+  const onHand = Number.isFinite(balance.quantityOnHand) ? balance.quantityOnHand : 0;
+  const reserved = Number.isFinite(balance.quantityReserved) ? balance.quantityReserved : 0;
+  const available = onHand - reserved;
+  return Math.max(0, Math.round((available + Number.EPSILON) * 1000) / 1000);
 }
 
+/**
+ * Verifica si hay suficiente stock disponible para cubrir una cantidad solicitada.
+ */
 export function canFulfillQuantity(balance: StockBalance, requestedQty: number): boolean {
-  return requestedQty > 0 && getAvailableStock(balance) >= requestedQty;
+  if (!Number.isFinite(requestedQty) || requestedQty <= 0) return false;
+  return getAvailableStock(balance) >= requestedQty;
 }
