@@ -1,6 +1,6 @@
 # TradePOS
 
-Sistema multi-comercio (*multi-tenant*) de bajo costo para **ventas presenciales y digitales**, diseñado para iniciar con un piloto propio y escalar hacia pequeñas y medianas empresas (pymes) y tiendas en línea.
+Sistema multi-comercio *multi-tenant* de bajo costo para **ventas presenciales y digitales**, diseñado para iniciar con un piloto propio y escalar hacia pequeñas y medianas empresas (pymes) y tiendas en línea.
 
 ## Alcance principal
 * **Agnóstico al sector:** soporta bienes físicos, servicios y combos (con variantes, lotes/vencimientos o mermas cuando el comercio lo active).

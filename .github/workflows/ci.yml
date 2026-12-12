@@ -1,4 +1,4 @@
-name: TradePOS CI
+name: CI Repositorio
 
 on:
   push:
