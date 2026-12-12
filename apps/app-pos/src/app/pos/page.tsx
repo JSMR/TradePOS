@@ -1,357 +1,402 @@
 "use client";
 
 import React, { useState } from "react";
-import { hasPermission, DEFAULT_ROLE_TEMPLATES } from "../../features/auth-rbac/permissions";
+import { DEFAULT_ROLE_TEMPLATES, hasPermission } from "../../features/auth-rbac/permissions";
 import {
-  calculateLine,
-  calculateDocumentTotals,
-  CalculatedLine,
-  TaxCategory,
-} from "../../features/pos/remissionsAndSales";
-import { resolveAvailableEmissionModes, EmissionMode } from "../../features/billing-co/emitter";
+  DianConfigState,
+  EmissionMode,
+  processDocumentEmission,
+  resolveAvailableEmissionModes,
+} from "../../features/billing-co/emitter";
+import { canFulfillQuantity, getAvailableStock, StockBalance } from "../../features/inventory/stock";
 import { PrintReceiptActions } from "../../components/PrintReceiptActions";
+import { sanitizeSingleLineText } from "../../features/shared/validators";
 
-type CatalogItem = {
+type CatalogProduct = {
   id: string;
   sku: string;
-  barcode: string;
   name: string;
   unitPrice: number;
-  unitCost: number;
-  taxCategory: TaxCategory;
   taxRate: number;
   trackStock: boolean;
-  availableStock: number;
+  balance: StockBalance;
 };
 
-// Catálogo de ejemplo para probar la interfaz localmente antes de conectar la BD
-const DEMO_CATALOG: CatalogItem[] = [
+type CartLine = {
+  product: CatalogProduct;
+  quantity: number;
+};
+
+const INITIAL_CATALOG: CatalogProduct[] = [
   {
-    id: "item-1",
-    sku: "ARR-001",
-    barcode: "7701234567890",
+    id: "prod-1",
+    sku: "ARR-1KG",
     name: "Arroz Blanco 1 kg",
     unitPrice: 4500,
-    unitCost: 3400,
-    taxCategory: "EXEMPT",
     taxRate: 0,
     trackStock: true,
-    availableStock: 24,
+    balance: { quantityOnHand: 24, quantityReserved: 2 },
   },
   {
-    id: "item-2",
-    sku: "ACE-002",
-    barcode: "7709876543210",
+    id: "prod-2",
+    sku: "ACE-900ML",
     name: "Aceite Vegetal 900 ml",
-    unitPrice: 9800,
-    unitCost: 7900,
-    taxCategory: "IVA",
-    taxRate: 19,
+    unitPrice: 10000,
+    taxRate: 0.19,
     trackStock: true,
-    availableStock: 12,
+    balance: { quantityOnHand: 18, quantityReserved: 4 },
   },
   {
-    id: "item-3",
-    sku: "SRV-001",
-    barcode: "SRV001",
-    name: "Servicio de Domicilio / Entrega",
-    unitPrice: 5000,
-    unitCost: 0,
-    taxCategory: "EXCLUDED",
+    id: "prod-3",
+    sku: "CAM-ALG",
+    name: "Camiseta Básica Algodón",
+    unitPrice: 28000,
+    taxRate: 0.19,
+    trackStock: true,
+    balance: { quantityOnHand: 8, quantityReserved: 2 },
+  },
+  {
+    id: "prod-4",
+    sku: "SRV-DOM",
+    name: "Servicio de Domicilio Local",
+    unitPrice: 7000,
     taxRate: 0,
     trackStock: false,
-    availableStock: 0,
+    balance: { quantityOnHand: 0, quantityReserved: 0 },
   },
 ];
 
+// Estado inicial sin emisión electrónica activa hasta que el comercio configure resolución y conexión
+const DEFAULT_DIAN_CONFIG: DianConfigState = {
+  dianStatus: "disabled",
+  hasActiveNumbering: false,
+  providerConfigured: false,
+};
+
 export default function PosPage() {
-  // Simulación de rol activo (en producción viene de tenant_members + roles)
   const permissions = DEFAULT_ROLE_TEMPLATES.admin;
-  const availableModes = resolveAvailableEmissionModes({
-    dianStatus: "disabled",
-    hasActiveNumbering: false,
-    providerConfigured: false,
-  });
+  const canSell = hasPermission(permissions, "can_sell");
+  const canIssueRemission = hasPermission(permissions, "can_issue_remission");
+  const canIssueElectronic = hasPermission(permissions, "can_issue_electronic_doc");
 
-  const [search, setSearch] = useState("");
-  const [lines, setLines] = useState<CalculatedLine[]>([]);
+  const [catalog, setCatalog] = useState<CatalogProduct[]>(INITIAL_CATALOG);
+  const [searchQuery, setSearchQuery] = useState<string>("");
+  const [cart, setCart] = useState<CartLine[]>([]);
   const [emissionMode, setEmissionMode] = useState<EmissionMode>("internal_ticket");
-  const [customerName, setCustomerName] = useState("");
-  const [customerDoc, setCustomerDoc] = useState("");
-  const [customerEmail, setCustomerEmail] = useState("");
   const [paymentMethod, setPaymentMethod] = useState<"cash" | "transfer" | "card">("cash");
-  const [lastIssuedDoc, setLastIssuedDoc] = useState<string | null>(null);
-  const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [lastDocNumber, setLastDocNumber] = useState<string | null>(null);
+  const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  const filteredCatalog = DEMO_CATALOG.filter((item) => {
-    const q = search.trim().toLowerCase();
+  const availableModes = resolveAvailableEmissionModes(DEFAULT_DIAN_CONFIG);
+
+  const filteredCatalog = catalog.filter((item) => {
+    const q = sanitizeSingleLineText(searchQuery).toLowerCase();
     if (!q) return true;
-    return (
-      item.name.toLowerCase().includes(q) ||
-      item.sku.toLowerCase().includes(q) ||
-      item.barcode.toLowerCase().includes(q)
-    );
+    return item.name.toLowerCase().includes(q) || item.sku.toLowerCase().includes(q);
   });
 
-  const addItem = (item: CatalogItem) => {
-    setStatusMessage(null);
-    setLines((prev) => {
-      const existing = prev.find((l) => l.itemId === item.id);
-      const nextQty = existing ? existing.quantity + 1 : 1;
+  const handleAddToCart = (product: CatalogProduct) => {
+    setErrorMsg(null);
+    setStatusMsg(null);
 
-      if (item.trackStock && nextQty > item.availableStock) {
-        setStatusMessage(`Stock disponible insuficiente para "${item.name}".`);
-        return prev;
-      }
+    const existing = cart.find((line) => line.product.id === product.id);
+    const nextQty = (existing ? existing.quantity : 0) + 1;
 
-      const updatedLine = calculateLine(
-        {
-          itemId: item.id,
-          description: item.name,
-          quantity: nextQty,
-          unitPrice: item.unitPrice,
-          unitCostSnapshot: item.unitCost,
-          taxCategory: item.taxCategory,
-          taxRate: item.taxRate,
-          discountAmount: existing?.discountAmount ?? 0,
-          trackStock: item.trackStock,
-        },
-        hasPermission(permissions, "can_apply_discount")
+    if (product.trackStock && !canFulfillQuantity(product.balance, nextQty)) {
+      const available = getAvailableStock(product.balance);
+      setErrorMsg(
+        `Stock insuficiente para "${product.name}". Disponible real: ${available} und.`
       );
+      return;
+    }
 
-      if (existing) {
-        return prev.map((l) => (l.itemId === item.id ? updatedLine : l));
-      }
-      return [...prev, updatedLine];
+    if (existing) {
+      setCart((prev) =>
+        prev.map((line) =>
+          line.product.id === product.id ? { ...line, quantity: nextQty } : line
+        )
+      );
+    } else {
+      setCart((prev) => [...prev, { product, quantity: 1 }]);
+    }
+  };
+
+  const handleRemoveFromCart = (productId: string) => {
+    setCart((prev) => prev.filter((line) => line.product.id !== productId));
+  };
+
+  const subtotal = cart.reduce(
+    (sum, line) => sum + line.product.unitPrice * line.quantity,
+    0
+  );
+  const taxTotal = Math.round(
+    cart.reduce(
+      (sum, line) => sum + line.product.unitPrice * line.quantity * line.product.taxRate,
+      0
+    )
+  );
+  const grandTotal = subtotal + taxTotal;
+
+  const handleEmitDocument = () => {
+    setErrorMsg(null);
+    setStatusMsg(null);
+
+    if (cart.length === 0) {
+      setErrorMsg("Agrega al menos un producto o servicio antes de emitir.");
+      return;
+    }
+
+    if (emissionMode === "internal_remission" && !canIssueRemission) {
+      setErrorMsg("Tu rol no tiene permiso para emitir remisiones.");
+      return;
+    }
+
+    if (emissionMode === "internal_ticket" && !canSell) {
+      setErrorMsg("Tu rol no tiene permiso para registrar ventas.");
+      return;
+    }
+
+    if (emissionMode === "electronic_dian" && (!canSell || !canIssueElectronic)) {
+      setErrorMsg("Tu rol no tiene permiso para emitir documentos electrónicos.");
+      return;
+    }
+
+    const emission = processDocumentEmission({
+      mode: emissionMode,
+      tenantId: "tenant-piloto",
+      branchId: "branch-principal",
+      cashRegisterId: "cash-1",
+      grandTotal,
+      dianConfig: DEFAULT_DIAN_CONFIG,
     });
-  };
 
-  const removeItem = (itemId: string) => {
-    setLines((prev) => prev.filter((l) => l.itemId !== itemId));
-  };
-
-  const totals = calculateDocumentTotals(lines);
-
-  const handleEmitDocument = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (lines.length === 0) {
-      setStatusMessage("Agrega al menos un producto o servicio antes de emitir.");
+    if (!emission.ok) {
+      setErrorMsg(emission.reason);
       return;
     }
 
-    if (emissionMode === "internal_remission" && !hasPermission(permissions, "can_issue_remission")) {
-      setStatusMessage("Tu rol no tiene permiso para emitir remisiones.");
-      return;
-    }
+    // Actualizar existencias: si es remisión reserva; si es venta descuenta físico
+    setCatalog((prev) =>
+      prev.map((item) => {
+        const line = cart.find((c) => c.product.id === item.id);
+        if (!line || !item.trackStock) return item;
 
-    if (emissionMode !== "internal_remission" && !hasPermission(permissions, "can_sell")) {
-      setStatusMessage("Tu rol no tiene permiso para registrar ventas.");
-      return;
-    }
+        if (emissionMode === "internal_remission") {
+          return {
+            ...item,
+            balance: {
+              ...item.balance,
+              quantityReserved: item.balance.quantityReserved + line.quantity,
+            },
+          };
+        }
 
-    const prefix = emissionMode === "internal_remission" ? "REM" : "DOC";
-    const generatedNumber = `${prefix}-${Date.now().toString().slice(-6)}`;
-    setLastIssuedDoc(generatedNumber);
-    setLines([]);
-    setStatusMessage(
-      emissionMode === "internal_remission"
-        ? `Remisión ${generatedNumber} registrada (stock reservado, documento operativo interno).`
-        : `Comprobante ${generatedNumber} emitido correctamente.`
+        return {
+          ...item,
+          balance: {
+            ...item.balance,
+            quantityOnHand: Math.max(0, item.balance.quantityOnHand - line.quantity),
+          },
+        };
+      })
     );
+
+    const prefix = emissionMode === "internal_remission" ? "REM" : "POS";
+    const generatedCode = `${prefix}-${String(Date.now()).slice(-6)}`;
+
+    setLastDocNumber(generatedCode);
+    setCart([]);
+    setStatusMsg(`${generatedCode}: ${emission.message}`);
   };
 
   return (
     <main className="mx-auto max-w-6xl p-4 text-slate-900">
-      <header className="mb-4 flex flex-wrap items-center justify-between gap-2 border-b border-slate-300 pb-3">
+      <header className="mb-4 flex flex-wrap items-center justify-between gap-3 border-b border-slate-300 pb-3">
         <div>
-          <h1 className="text-xl font-bold">TradePOS — Caja, Remisiones y Ventas</h1>
+          <h1 className="text-xl font-bold">TradePOS — Punto de Venta y Remisiones</h1>
           <p className="text-xs text-slate-700">
-            Modo fiscal DIAN: Inactivo (usando comprobantes internos y remisiones)
+            Selecciona productos, elige comprobante interno o remisión operativa y genera el
+            soporte de entrega.
           </p>
         </div>
+
+        <span className="rounded border border-slate-300 bg-slate-50 px-3 py-1 text-xs font-medium text-slate-800">
+          Emisión electrónica DIAN:{" "}
+          <strong>{availableModes.includes("electronic_dian") ? "Activa" : "Desactivada (operación interna)"}</strong>
+        </span>
       </header>
 
-      <div className="grid gap-6 md:grid-cols-12">
-        {/* Columna izquierda: Catálogo y búsqueda rápida */}
-        <section aria-label="Catálogo de productos y servicios" className="md:col-span-7">
-          <label htmlFor="pos-search" className="block text-sm font-semibold">
-            Buscar por código de barras, SKU o nombre
-          </label>
-          <input
-            id="pos-search"
-            type="search"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="Escanea código o escribe nombre..."
-            className="mt-1 w-full rounded border border-slate-400 bg-white px-3 py-2 text-sm focus:outline focus:outline-2 focus:outline-offset-2"
-          />
+      {errorMsg && (
+        <p role="alert" className="mb-4 text-xs font-semibold text-red-800">
+          {errorMsg}
+        </p>
+      )}
+      {statusMsg && (
+        <p role="status" className="mb-4 text-xs font-semibold text-emerald-900">
+          {statusMsg}
+        </p>
+      )}
 
-          <ul className="mt-3 grid gap-2 sm:grid-cols-2">
-            {filteredCatalog.map((item) => (
-              <li key={item.id} className="rounded border border-slate-300 bg-white p-3">
-                <div className="flex items-start justify-between gap-2">
-                  <div>
-                    <p className="text-sm font-semibold">{item.name}</p>
-                    <p className="text-xs text-slate-700">
-                      SKU: {item.sku} · {item.trackStock ? `Disp: ${item.availableStock}` : "Servicio"}
-                    </p>
-                    {hasPermission(permissions, "can_view_cost") && item.trackStock && (
-                      <p className="text-xs text-slate-600">Costo: ${item.unitCost.toLocaleString("es-CO")}</p>
-                    )}
-                  </div>
-                  <span className="text-sm font-bold">${item.unitPrice.toLocaleString("es-CO")}</span>
-                </div>
+      <div className="grid gap-6 lg:grid-cols-12">
+        {/* Catálogo de productos */}
+        <section aria-label="Catálogo disponible" className="space-y-3 lg:col-span-7">
+          <div>
+            <label htmlFor="pos-search" className="block text-xs font-semibold">
+              Buscar por nombre o código SKU
+            </label>
+            <input
+              id="pos-search"
+              type="search"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Ej. Arroz, Aceite, Camiseta..."
+              className="mt-1 w-full rounded border border-slate-400 bg-white px-3 py-1.5 text-sm focus:outline focus:outline-2"
+            />
+          </div>
 
-                <button
-                  type="button"
-                  onClick={() => addItem(item)}
-                  className="mt-2 w-full rounded bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 focus:outline focus:outline-2 focus:outline-offset-2"
+          <div className="grid gap-3 sm:grid-cols-2">
+            {filteredCatalog.map((item) => {
+              const available = item.trackStock ? getAvailableStock(item.balance) : null;
+              return (
+                <article
+                  key={item.id}
+                  className="flex flex-col justify-between rounded-lg border border-slate-300 bg-white p-3.5"
                 >
-                  Agregar
-                </button>
-              </li>
-            ))}
-          </ul>
+                  <div>
+                    <p className="font-mono text-[11px] text-slate-600">{item.sku}</p>
+                    <h2 className="text-sm font-bold">{item.name}</h2>
+                    <p className="mt-1 text-sm font-semibold text-slate-900">
+                      ${item.unitPrice.toLocaleString("es-CO")}{" "}
+                      <span className="text-xs font-normal text-slate-600">
+                        {item.taxRate > 0 ? `(IVA ${Math.round(item.taxRate * 100)}%)` : "(Exento / 0%)"}
+                      </span>
+                    </p>
+                    <p className="mt-1 text-xs text-slate-700">
+                      {available !== null
+                        ? `Disponible: ${available} und (Reservado: ${item.balance.quantityReserved})`
+                        : "Servicio sin límite de stock"}
+                    </p>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => handleAddToCart(item)}
+                    className="mt-3 rounded bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 focus:outline focus:outline-2 focus:outline-offset-2"
+                  >
+                    Agregar al pedido
+                  </button>
+                </article>
+              );
+            })}
+          </div>
         </section>
 
-        {/* Columna derecha: Carrito, datos mínimos y emisión */}
-        <section aria-label="Detalle del documento" className="rounded-lg border border-slate-300 bg-white p-4 md:col-span-5">
-          <form onSubmit={handleEmitDocument}>
-            <label htmlFor="emission-mode" className="block text-sm font-semibold">
-              Tipo de documento
-            </label>
-            <select
-              id="emission-mode"
-              value={emissionMode}
-              onChange={(e) => setEmissionMode(e.target.value as EmissionMode)}
-              className="mt-1 w-full rounded border border-slate-400 bg-white px-3 py-2 text-sm focus:outline focus:outline-2 focus:outline-offset-2"
-            >
-              {availableModes.includes("internal_ticket") && (
-                <option value="internal_ticket">Comprobante interno de venta</option>
-              )}
-              {availableModes.includes("internal_remission") && (
-                <option value="internal_remission">Remisión / Orden interna (reserva stock)</option>
-              )}
-              {availableModes.includes("electronic_dian") && (
-                <option value="electronic_dian">Documento Electrónico DIAN (POS / Factura)</option>
-              )}
-            </select>
+        {/* Resumen de venta / remisión */}
+        <section aria-label="Detalle del documento" className="space-y-4 lg:col-span-5">
+          <div className="rounded-lg border border-slate-300 bg-white p-4">
+            <h2 className="text-base font-semibold">Detalle de operación</h2>
 
-            <div className="mt-3">
-              <h2 className="text-sm font-semibold">Ítems ({lines.length})</h2>
-              {lines.length === 0 ? (
-                <p className="mt-1 text-xs text-slate-700">Aún no hay ítems en este documento.</p>
-              ) : (
-                <ul className="mt-2 divide-y divide-slate-200 text-xs">
-                  {lines.map((l) => (
-                    <li key={l.itemId} className="flex items-center justify-between gap-2 py-2">
-                      <div>
-                        <p className="font-medium">{l.description}</p>
-                        <p className="text-slate-700">
-                          {l.quantity} x ${l.unitPrice.toLocaleString("es-CO")} (Imp: ${l.lineTax.toLocaleString("es-CO")})
-                        </p>
-                      </div>
-                      <div className="flex items-center gap-2">
-                        <span className="font-semibold">${l.lineTotal.toLocaleString("es-CO")}</span>
-                        <button
-                          type="button"
-                          onClick={() => removeItem(l.itemId)}
-                          aria-label={`Quitar ${l.description}`}
-                          className="rounded border border-slate-400 px-2 py-0.5 text-xs hover:bg-slate-100 focus:outline focus:outline-2"
-                        >
-                          Quitar
-                        </button>
-                      </div>
-                    </li>
-                  ))}
-                </ul>
-              )}
+            {cart.length === 0 ? (
+              <p className="mt-3 text-xs text-slate-600">
+                Aún no hay ítems seleccionados. Agrega productos desde el catálogo.
+              </p>
+            ) : (
+              <ul className="mt-3 divide-y divide-slate-200 text-xs">
+                {cart.map((line) => (
+                  <li key={line.product.id} className="flex items-center justify-between gap-2 py-2">
+                    <div>
+                      <p className="font-semibold">{line.product.name}</p>
+                      <p className="text-slate-700">
+                        {line.quantity} x ${line.product.unitPrice.toLocaleString("es-CO")}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <span className="font-semibold">
+                        ${(line.product.unitPrice * line.quantity).toLocaleString("es-CO")}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveFromCart(line.product.id)}
+                        aria-label={`Quitar ${line.product.name}`}
+                        className="rounded border border-slate-400 px-2 py-0.5 text-xs text-slate-800 hover:bg-slate-100 focus:outline focus:outline-2"
+                      >
+                        Quitar
+                      </button>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            )}
+
+            <div className="mt-4 space-y-1 border-t border-slate-200 pt-3 text-xs">
+              <p className="flex justify-between">
+                <span>Subtotal:</span>
+                <span>${subtotal.toLocaleString("es-CO")}</span>
+              </p>
+              <p className="flex justify-between">
+                <span>Impuestos estimados:</span>
+                <span>${taxTotal.toLocaleString("es-CO")}</span>
+              </p>
+              <p className="flex justify-between text-sm font-bold">
+                <span>Total:</span>
+                <span>${grandTotal.toLocaleString("es-CO")}</span>
+              </p>
             </div>
 
-            {/* Datos mínimos del comprador (sin exigir RUT ni campos innecesarios) */}
-            <fieldset className="mt-4 border-t border-slate-200 pt-3">
-              <legend className="text-xs font-semibold text-slate-800">
-                Datos del comprador (opcional en venta general; no se exige RUT)
-              </legend>
-              <div className="mt-2 grid gap-2">
-                <input
-                  type="text"
-                  aria-label="Nombre o razón social del comprador"
-                  value={customerName}
-                  onChange={(e) => setCustomerName(e.target.value)}
-                  placeholder="Nombre o razón social (opcional)"
-                  className="rounded border border-slate-400 px-2.5 py-1.5 text-xs focus:outline focus:outline-2"
-                />
-                <input
-                  type="text"
-                  aria-label="Número de identificación del comprador"
-                  value={customerDoc}
-                  onChange={(e) => setCustomerDoc(e.target.value)}
-                  placeholder="CC / NIT / CE (opcional)"
-                  className="rounded border border-slate-400 px-2.5 py-1.5 text-xs focus:outline focus:outline-2"
-                />
-                <input
-                  type="email"
-                  aria-label="Correo electrónico para envío digital"
-                  value={customerEmail}
-                  onChange={(e) => setCustomerEmail(e.target.value)}
-                  placeholder="Correo solo si pide envío digital (opcional)"
-                  className="rounded border border-slate-400 px-2.5 py-1.5 text-xs focus:outline focus:outline-2"
-                />
+            <div className="mt-4 space-y-3 border-t border-slate-200 pt-3">
+              <div>
+                <label htmlFor="emission-mode" className="block text-xs font-semibold">
+                  Tipo de documento a generar
+                </label>
+                <select
+                  id="emission-mode"
+                  value={emissionMode}
+                  onChange={(e) => setEmissionMode(e.target.value as EmissionMode)}
+                  className="mt-1 w-full rounded border border-slate-400 bg-white px-2.5 py-1.5 text-xs focus:outline focus:outline-2"
+                >
+                  <option value="internal_ticket">Comprobante interno de venta</option>
+                  <option value="internal_remission">
+                    Remisión operativa (reserva stock, sin emisión fiscal)
+                  </option>
+                  {availableModes.includes("electronic_dian") && (
+                    <option value="electronic_dian">Documento electrónico / DEE POS</option>
+                  )}
+                </select>
               </div>
-            </fieldset>
 
-            {emissionMode !== "internal_remission" && (
-              <div className="mt-3">
+              <div>
                 <label htmlFor="payment-method" className="block text-xs font-semibold">
                   Medio de pago
                 </label>
                 <select
                   id="payment-method"
                   value={paymentMethod}
-                  onChange={(e) => setPaymentMethod(e.target.value as "cash" | "transfer" | "card")}
+                  onChange={(e) =>
+                    setPaymentMethod(e.target.value as "cash" | "transfer" | "card")
+                  }
                   className="mt-1 w-full rounded border border-slate-400 bg-white px-2.5 py-1.5 text-xs focus:outline focus:outline-2"
                 >
                   <option value="cash">Efectivo</option>
-                  <option value="transfer">Transferencia</option>
+                  <option value="transfer">Transferencia / QR</option>
                   <option value="card">Tarjeta / Datáfono</option>
                 </select>
               </div>
-            )}
 
-            <dl className="mt-4 space-y-1 border-t border-slate-300 pt-3 text-xs">
-              <div className="flex justify-between">
-                <dt>Subtotal:</dt>
-                <dd>${totals.subtotal.toLocaleString("es-CO")}</dd>
-              </div>
-              <div className="flex justify-between">
-                <dt>Impuestos:</dt>
-                <dd>${totals.taxTotal.toLocaleString("es-CO")}</dd>
-              </div>
-              <div className="flex justify-between text-sm font-bold">
-                <dt>Total:</dt>
-                <dd>${totals.grandTotal.toLocaleString("es-CO")}</dd>
-              </div>
-            </dl>
+              <button
+                type="button"
+                onClick={handleEmitDocument}
+                className="w-full rounded bg-slate-900 px-4 py-2 text-sm font-semibold text-white hover:bg-slate-800 focus:outline focus:outline-2 focus:outline-offset-2"
+              >
+                Confirmar y emitir documento
+              </button>
+            </div>
+          </div>
 
-            <button
-              type="submit"
-              className="mt-4 w-full rounded bg-slate-900 px-4 py-2 text-sm font-semibold text-white hover:bg-slate-800 focus:outline focus:outline-2 focus:outline-offset-2"
-            >
-              {emissionMode === "internal_remission" ? "Guardar remisión" : "Emitir documento"}
-            </button>
-          </form>
-
-          {statusMessage && (
-            <p role="status" className="mt-3 text-xs font-semibold text-slate-900">
-              {statusMessage}
-            </p>
-          )}
-
-          {lastIssuedDoc && (
-            <div className="mt-3 border-t border-slate-200 pt-3">
+          {lastDocNumber && (
+            <div className="rounded-lg border border-slate-300 bg-slate-50 p-4">
               <PrintReceiptActions
-                docNumber={lastIssuedDoc}
+                docNumber={lastDocNumber}
                 onPrintThermal={() => window.print()}
                 onDownloadPdf={() => window.print()}
               />
