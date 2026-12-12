@@ -1,0 +1,24 @@
+name: TradePOS CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  check-repo:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout del código
+        uses: actions/checkout@v4
+
+      - name: Verificar estructura y ausencia de secretos .env reales
+        run: |
+          if [ -f ".env" ] || [ -f ".env.local" ]; then
+            echo "Error: No subas archivos .env reales al repositorio."
+            exit 1
+          fi
+          test -f README.md
+          test -f supabase/migrations/001_init.sql
+          test -f supabase/migrations/002_rls_policies.sql
