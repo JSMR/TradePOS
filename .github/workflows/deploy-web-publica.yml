@@ -28,12 +28,10 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: "20"
-          cache: "npm"
-          cache-dependency-path: apps/web-publica/package-lock.json
 
       - name: Install dependencies
         working-directory: apps/web-publica
-        run: npm ci
+        run: npm install
 
       - name: Build static site
         working-directory: apps/web-publica
