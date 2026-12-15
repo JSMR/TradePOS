@@ -1,3 +1,5 @@
+import { createClient, type SupabaseClient } from "@supabase/supabase-js";
+
 export type SupabaseRuntimeConfig = {
   url: string | null;
   anonKey: string | null;
@@ -24,4 +26,23 @@ export function getSupabaseRuntimeConfig(): SupabaseRuntimeConfig {
     anonKey: anonKey || null,
     isConfigured: Boolean(url && anonKey),
   };
+}
+
+let browserClient: SupabaseClient | null = null;
+
+/**
+ * Devuelve una instancia reutilizable de Supabase cuando las variables están configuradas.
+ * Retorna null si falta URL o clave pública, permitiendo mantener fallback en modo local.
+ */
+export function getSupabaseClient(): SupabaseClient | null {
+  const { url, anonKey, isConfigured } = getSupabaseRuntimeConfig();
+  if (!isConfigured || !url || !anonKey) {
+    return null;
+  }
+
+  if (!browserClient) {
+    browserClient = createClient(url, anonKey);
+  }
+
+  return browserClient;
 }

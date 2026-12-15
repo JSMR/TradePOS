@@ -1,10 +1,19 @@
 import React from "react";
+import Link from "next/link";
 import { CookieConsentBanner } from "../components/CookieConsentBanner";
 
 export default function LegalPage() {
   return (
     <main className="mx-auto max-w-4xl px-4 py-8 text-slate-900">
       <header className="border-b border-slate-300 pb-4">
+        <div className="mb-3">
+          <Link
+            href="/"
+            className="inline-block rounded border border-slate-300 bg-white px-3 py-1 text-xs font-semibold text-slate-800 hover:bg-slate-100"
+          >
+            ← Volver al inicio
+          </Link>
+        </div>
         <h1 className="text-2xl font-bold">TradePOS — Privacidad, Términos y Transparencia</h1>
         <p className="mt-1 text-xs text-slate-700">
           Información clara sobre uso de datos, cookies, remisiones vs. emisión electrónica,
@@ -17,7 +26,7 @@ export default function LegalPage() {
           Privacidad y datos
         </a>
         <a href="#cookies" className="underline hover:text-slate-700">
-          Cookies (#cookies)
+          Cookies
         </a>
         <a href="#terminos" className="underline hover:text-slate-700">
           Términos y emisión
@@ -36,7 +45,7 @@ export default function LegalPage() {
           <p className="mt-2 text-xs text-slate-800">
             Recolectamos únicamente los datos estrictamente necesarios para operar el punto de venta,
             el inventario, las remisiones o las solicitudes que tú decidas enviar. Cada comercio opera
-            de forma aislada mediante reglas de seguridad por comercio (RLS)[cite: 4]. No vendemos
+            de forma aislada mediante reglas de seguridad por comercio (RLS). No vendemos
             datos personales ni usamos patrones oscuros para ocultar opciones.
           </p>
         </section>
