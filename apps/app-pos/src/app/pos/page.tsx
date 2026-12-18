@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
 import { DEFAULT_ROLE_TEMPLATES, hasPermission } from "../../features/auth-rbac/permissions";
 import {
   DianConfigState,
@@ -11,13 +11,29 @@ import {
 import { canFulfillQuantity, getAvailableStock, StockBalance } from "../../features/inventory/stock";
 import { PrintReceiptActions } from "../../components/PrintReceiptActions";
 import { sanitizeSingleLineText } from "../../features/shared/validators";
+import {
+  ActiveMembership,
+  getActiveMembership,
+  getCurrentSessionAndUser,
+} from "../../lib/authSession";
+import {
+  createPosDocument,
+  fetchPosCatalog,
+  LivePosProduct,
+} from "../../lib/posService";
+import { getSupabaseClient } from "../../lib/supabaseClient";
 
 type CatalogProduct = {
-  id: string;
+  id: string; // item_id
+  balanceId?: string;
+  tenantId?: string;
+  branchId?: string;
   sku: string;
   name: string;
   unitPrice: number;
-  taxRate: number;
+  unitCost: number;
+  taxCategory: "IVA" | "INC" | "EXEMPT" | "EXCLUDED";
+  taxRate: number; // decimal para cálculo UI (ej. 0.19) o porcentaje convertido
   trackStock: boolean;
   balance: StockBalance;
 };
@@ -33,6 +49,8 @@ const INITIAL_CATALOG: CatalogProduct[] = [
     sku: "ARR-1KG",
     name: "Arroz Blanco 1 kg",
     unitPrice: 4500,
+    unitCost: 3400,
+    taxCategory: "EXEMPT",
     taxRate: 0,
     trackStock: true,
     balance: { quantityOnHand: 24, quantityReserved: 2 },
@@ -42,6 +60,8 @@ const INITIAL_CATALOG: CatalogProduct[] = [
     sku: "ACE-900ML",
     name: "Aceite Vegetal 900 ml",
     unitPrice: 10000,
+    unitCost: 7800,
+    taxCategory: "IVA",
     taxRate: 0.19,
     trackStock: true,
     balance: { quantityOnHand: 18, quantityReserved: 4 },
@@ -51,6 +71,8 @@ const INITIAL_CATALOG: CatalogProduct[] = [
     sku: "CAM-ALG",
     name: "Camiseta Básica Algodón",
     unitPrice: 28000,
+    unitCost: 18500,
+    taxCategory: "IVA",
     taxRate: 0.19,
     trackStock: true,
     balance: { quantityOnHand: 8, quantityReserved: 2 },
@@ -60,18 +82,36 @@ const INITIAL_CATALOG: CatalogProduct[] = [
     sku: "SRV-DOM",
     name: "Servicio de Domicilio Local",
     unitPrice: 7000,
+    unitCost: 0,
+    taxCategory: "EXEMPT",
     taxRate: 0,
     trackStock: false,
     balance: { quantityOnHand: 0, quantityReserved: 0 },
   },
 ];
 
-// Estado inicial sin emisión electrónica activa hasta que el comercio configure resolución y conexión
 const DEFAULT_DIAN_CONFIG: DianConfigState = {
   dianStatus: "disabled",
   hasActiveNumbering: false,
   providerConfigured: false,
 };
+
+function mapLiveCatalog(liveItems: LivePosProduct[]): CatalogProduct[] {
+  return liveItems.map((item) => ({
+    id: item.id,
+    balanceId: item.balanceId,
+    tenantId: item.tenantId,
+    branchId: item.branchId,
+    sku: item.sku,
+    name: item.name,
+    unitPrice: item.unitPrice,
+    unitCost: item.unitCost,
+    taxCategory: item.taxCategory,
+    taxRate: item.taxRate > 1 ? item.taxRate / 100 : item.taxRate,
+    trackStock: item.trackStock,
+    balance: item.balance,
+  }));
+}
 
 export default function PosPage() {
   const permissions = DEFAULT_ROLE_TEMPLATES.admin;
@@ -80,6 +120,12 @@ export default function PosPage() {
   const canIssueElectronic = hasPermission(permissions, "can_issue_electronic_doc");
 
   const [catalog, setCatalog] = useState<CatalogProduct[]>(INITIAL_CATALOG);
+  const [membership, setMembership] = useState<ActiveMembership | null>(null);
+  const [userId, setUserId] = useState<string | null>(null);
+  const [isLiveMode, setIsLiveMode] = useState<boolean>(false);
+  const [loadingSession, setLoadingSession] = useState<boolean>(true);
+  const [submitting, setSubmitting] = useState<boolean>(false);
+
   const [searchQuery, setSearchQuery] = useState<string>("");
   const [cart, setCart] = useState<CartLine[]>([]);
   const [emissionMode, setEmissionMode] = useState<EmissionMode>("internal_ticket");
@@ -89,6 +135,78 @@ export default function PosPage() {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const availableModes = resolveAvailableEmissionModes(DEFAULT_DIAN_CONFIG);
+
+  const loadSessionAndCatalog = useCallback(async () => {
+    setLoadingSession(true);
+    setErrorMsg(null);
+
+    const supabase = getSupabaseClient();
+    if (!supabase) {
+      setIsLiveMode(false);
+      setMembership(null);
+      setUserId(null);
+      setCatalog(INITIAL_CATALOG);
+      setLoadingSession(false);
+      return;
+    }
+
+    const { user } = await getCurrentSessionAndUser();
+    if (!user) {
+      setIsLiveMode(false);
+      setMembership(null);
+      setUserId(null);
+      setCatalog([]);
+      setErrorMsg("Inicia sesión en el panel principal para operar el POS en vivo.");
+      setLoadingSession(false);
+      return;
+    }
+
+    setUserId(user.id);
+    const { membership: activeMembership, error: membershipError } = await getActiveMembership(
+      user.id
+    );
+
+    if (membershipError || !activeMembership) {
+      setIsLiveMode(false);
+      setMembership(null);
+      setCatalog([]);
+      setErrorMsg(membershipError ?? "No se encontró una membresía activa.");
+      setLoadingSession(false);
+      return;
+    }
+
+    setMembership(activeMembership);
+    setIsLiveMode(true);
+
+    const { items, error: catalogError } = await fetchPosCatalog(
+      activeMembership.tenant_id,
+      activeMembership.default_branch_id
+    );
+
+    if (catalogError) {
+      setErrorMsg(`Error cargando catálogo: ${catalogError}`);
+      setCatalog([]);
+    } else {
+      setCatalog(mapLiveCatalog(items));
+    }
+
+    setLoadingSession(false);
+  }, []);
+
+  useEffect(() => {
+    loadSessionAndCatalog();
+
+    const supabase = getSupabaseClient();
+    if (!supabase) return;
+
+    const { data: authListener } = supabase.auth.onAuthStateChange(() => {
+      loadSessionAndCatalog();
+    });
+
+    return () => {
+      authListener.subscription.unsubscribe();
+    };
+  }, [loadSessionAndCatalog]);
 
   const filteredCatalog = catalog.filter((item) => {
     const q = sanitizeSingleLineText(searchQuery).toLowerCase();
@@ -138,7 +256,7 @@ export default function PosPage() {
   );
   const grandTotal = subtotal + taxTotal;
 
-  const handleEmitDocument = () => {
+  const handleEmitDocument = async () => {
     setErrorMsg(null);
     setStatusMsg(null);
 
@@ -164,8 +282,8 @@ export default function PosPage() {
 
     const emission = processDocumentEmission({
       mode: emissionMode,
-      tenantId: "tenant-piloto",
-      branchId: "branch-principal",
+      tenantId: membership?.tenant_id ?? "tenant-piloto",
+      branchId: membership?.default_branch_id ?? "branch-principal",
       cashRegisterId: "cash-1",
       grandTotal,
       dianConfig: DEFAULT_DIAN_CONFIG,
@@ -176,7 +294,80 @@ export default function PosPage() {
       return;
     }
 
-    // Actualizar existencias: si es remisión reserva; si es venta descuenta físico
+    if (isLiveMode) {
+      if (!membership) {
+        setErrorMsg("No hay membresía activa para guardar el documento.");
+        return;
+      }
+
+      const targetBranchId =
+        cart[0]?.product.branchId ?? membership.default_branch_id ?? "";
+      if (!targetBranchId) {
+        setErrorMsg("No se encontró una sede activa para emitir el documento.");
+        return;
+      }
+
+      const liveLines = cart.map((line) => {
+        const taxRatePercent =
+          line.product.taxRate <= 1 ? line.product.taxRate * 100 : line.product.taxRate;
+
+        const liveProduct: LivePosProduct = {
+          id: line.product.id,
+          balanceId: line.product.balanceId ?? "",
+          tenantId: line.product.tenantId ?? membership.tenant_id,
+          branchId: line.product.branchId ?? targetBranchId,
+          sku: line.product.sku,
+          barcode: "",
+          name: line.product.name,
+          unitPrice: line.product.unitPrice,
+          unitCost: line.product.unitCost,
+          taxCategory: line.product.taxCategory,
+          taxRate: taxRatePercent,
+          trackStock: line.product.trackStock,
+          balance: line.product.balance,
+        };
+
+        return {
+          product: liveProduct,
+          quantity: line.quantity,
+          discountAmount: 0,
+        };
+      });
+
+      setSubmitting(true);
+      const { docLabel, error } = await createPosDocument({
+        tenantId: membership.tenant_id,
+        branchId: targetBranchId,
+        userId,
+        docKind: emissionMode === "internal_remission" ? "remission" : "internal_ticket",
+        paymentMethod,
+        lines: liveLines,
+      });
+      setSubmitting(false);
+
+      if (error) {
+        setErrorMsg(`No se pudo guardar en Supabase: ${error}`);
+        return;
+      }
+
+      const { items: refreshedItems, error: refreshError } = await fetchPosCatalog(
+        membership.tenant_id,
+        membership.default_branch_id
+      );
+
+      if (refreshError) {
+        setErrorMsg(`Documento guardado, pero falló al refrescar stock: ${refreshError}`);
+      } else {
+        setCatalog(mapLiveCatalog(refreshedItems));
+      }
+
+      setLastDocNumber(docLabel ?? "DOC");
+      setCart([]);
+      setStatusMsg(`${docLabel}: ${emission.message} (persistido en Supabase).`);
+      return;
+    }
+
+    // Modo local sin Supabase
     setCatalog((prev) =>
       prev.map((item) => {
         const line = cart.find((c) => c.product.id === item.id);
@@ -221,10 +412,26 @@ export default function PosPage() {
           </p>
         </div>
 
-        <span className="rounded border border-slate-300 bg-slate-50 px-3 py-1 text-xs font-medium text-slate-800">
-          Emisión electrónica DIAN:{" "}
-          <strong>{availableModes.includes("electronic_dian") ? "Activa" : "Desactivada (operación interna)"}</strong>
-        </span>
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          <span
+            className={`rounded px-2.5 py-1 font-semibold ${
+              isLiveMode ? "bg-emerald-100 text-emerald-900" : "bg-slate-200 text-slate-800"
+            }`}
+          >
+            {loadingSession
+              ? "Verificando sesión..."
+              : isLiveMode
+                ? `Supabase activo · ${membership?.tenant_name ?? "Comercio"}`
+                : "Modo local / sin sesión activa"}
+          </span>
+
+          <span className="rounded border border-slate-300 bg-slate-50 px-3 py-1 font-medium text-slate-800">
+            DIAN:{" "}
+            <strong>
+              {availableModes.includes("electronic_dian") ? "Activa" : "Desactivada"}
+            </strong>
+          </span>
+        </div>
       </header>
 
       {errorMsg && (
@@ -255,41 +462,52 @@ export default function PosPage() {
             />
           </div>
 
-          <div className="grid gap-3 sm:grid-cols-2">
-            {filteredCatalog.map((item) => {
-              const available = item.trackStock ? getAvailableStock(item.balance) : null;
-              return (
-                <article
-                  key={item.id}
-                  className="flex flex-col justify-between rounded-lg border border-slate-300 bg-white p-3.5"
-                >
-                  <div>
-                    <p className="font-mono text-[11px] text-slate-600">{item.sku}</p>
-                    <h2 className="text-sm font-bold">{item.name}</h2>
-                    <p className="mt-1 text-sm font-semibold text-slate-900">
-                      ${item.unitPrice.toLocaleString("es-CO")}{" "}
-                      <span className="text-xs font-normal text-slate-600">
-                        {item.taxRate > 0 ? `(IVA ${Math.round(item.taxRate * 100)}%)` : "(Exento / 0%)"}
-                      </span>
-                    </p>
-                    <p className="mt-1 text-xs text-slate-700">
-                      {available !== null
-                        ? `Disponible: ${available} und (Reservado: ${item.balance.quantityReserved})`
-                        : "Servicio sin límite de stock"}
-                    </p>
-                  </div>
-
-                  <button
-                    type="button"
-                    onClick={() => handleAddToCart(item)}
-                    className="mt-3 rounded bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 focus:outline focus:outline-2 focus:outline-offset-2"
+          {filteredCatalog.length === 0 ? (
+            <p className="rounded-lg border border-slate-300 bg-white p-4 text-xs text-slate-600">
+              {loadingSession
+                ? "Cargando catálogo..."
+                : "No hay productos disponibles para mostrar."}
+            </p>
+          ) : (
+            <div className="grid gap-3 sm:grid-cols-2">
+              {filteredCatalog.map((item) => {
+                const available = item.trackStock ? getAvailableStock(item.balance) : null;
+                return (
+                  <article
+                    key={item.id}
+                    className="flex flex-col justify-between rounded-lg border border-slate-300 bg-white p-3.5"
                   >
-                    Agregar al pedido
-                  </button>
-                </article>
-              );
-            })}
-          </div>
+                    <div>
+                      <p className="font-mono text-[11px] text-slate-600">{item.sku}</p>
+                      <h2 className="text-sm font-bold">{item.name}</h2>
+                      <p className="mt-1 text-sm font-semibold text-slate-900">
+                        ${item.unitPrice.toLocaleString("es-CO")}{" "}
+                        <span className="text-xs font-normal text-slate-600">
+                          {item.taxRate > 0
+                            ? `(${item.taxCategory} ${Math.round(item.taxRate * 100)}%)`
+                            : "(Exento / 0%)"}
+                        </span>
+                      </p>
+                      <p className="mt-1 text-xs text-slate-700">
+                        {available !== null
+                          ? `Disponible: ${available} und (Reservado: ${item.balance.quantityReserved})`
+                          : "Servicio sin límite de stock"}
+                      </p>
+                    </div>
+
+                    <button
+                      type="button"
+                      disabled={submitting}
+                      onClick={() => handleAddToCart(item)}
+                      className="mt-3 rounded bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50 focus:outline focus:outline-2 focus:outline-offset-2"
+                    >
+                      Agregar al pedido
+                    </button>
+                  </article>
+                );
+              })}
+            </div>
+          )}
         </section>
 
         {/* Resumen de venta / remisión */}
@@ -353,6 +571,7 @@ export default function PosPage() {
                   id="emission-mode"
                   value={emissionMode}
                   onChange={(e) => setEmissionMode(e.target.value as EmissionMode)}
+                  disabled={submitting}
                   className="mt-1 w-full rounded border border-slate-400 bg-white px-2.5 py-1.5 text-xs focus:outline focus:outline-2"
                 >
                   <option value="internal_ticket">Comprobante interno de venta</option>
@@ -375,6 +594,7 @@ export default function PosPage() {
                   onChange={(e) =>
                     setPaymentMethod(e.target.value as "cash" | "transfer" | "card")
                   }
+                  disabled={submitting}
                   className="mt-1 w-full rounded border border-slate-400 bg-white px-2.5 py-1.5 text-xs focus:outline focus:outline-2"
                 >
                   <option value="cash">Efectivo</option>
@@ -385,10 +605,11 @@ export default function PosPage() {
 
               <button
                 type="button"
+                disabled={submitting || cart.length === 0}
                 onClick={handleEmitDocument}
-                className="w-full rounded bg-slate-900 px-4 py-2 text-sm font-semibold text-white hover:bg-slate-800 focus:outline focus:outline-2 focus:outline-offset-2"
+                className="w-full rounded bg-slate-900 px-4 py-2 text-sm font-semibold text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50 focus:outline focus:outline-2 focus:outline-offset-2"
               >
-                Confirmar y emitir documento
+                {submitting ? "Emitiendo..." : "Confirmar y emitir documento"}
               </button>
             </div>
           </div>
