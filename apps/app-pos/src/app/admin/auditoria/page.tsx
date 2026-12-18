@@ -1,131 +1,123 @@
 "use client";
 
-import React, { useState } from "react";
-import { DEFAULT_ROLE_TEMPLATES, hasPermission } from "../../../features/auth-rbac/permissions";
-import { AuditActionCategory, AuditLogEntry } from "../../../features/audit/auditLog";
+import React, { useCallback, useEffect, useState } from "react";
+import Link from "next/link";
+import {
+  ActiveMembership,
+  getActiveMembership,
+  getCurrentSessionAndUser,
+} from "../../../lib/authSession";
+import { fetchAuditLogs, LiveAuditLogRow } from "../../../lib/adminService";
+import { getSupabaseClient } from "../../../lib/supabaseClient";
 
-const SAMPLE_AUDIT_LOGS: AuditLogEntry[] = [
-  {
-    id: "aud-001",
-    tenantId: "tenant-piloto",
-    actorLabel: "Admin Comercio",
-    action: "role_permissions_updated",
-    entityType: "roles",
-    entityId: "role-seller",
-    summary: "Permisos de rol 'seller' revisados: emisión de remisiones y ventas activas.",
-    createdAt: "2026-12-12T16:10:00.000Z",
-  },
-  {
-    id: "aud-002",
-    tenantId: "tenant-piloto",
-    actorLabel: "Cajero Turno 1",
-    action: "remission_converted_to_sale",
-    entityType: "documents",
-    entityId: "REM-000101",
-    summary: "Remisión REM-000101 convertida a comprobante interno; reserva liberada.",
-    createdAt: "2026-12-12T17:05:00.000Z",
-  },
-  {
-    id: "aud-003",
-    tenantId: "tenant-piloto",
-    actorLabel: "Admin Comercio",
-    action: "privacy_deletion_requested",
-    entityType: "customers",
-    entityId: "cust-1",
-    summary: "Solicitud de eliminación / baja de comunicaciones registrada para titular.",
-    createdAt: "2026-12-12T17:42:00.000Z",
-  },
-];
+export default function AuditoriaAdminPage() {
+  const [membership, setMembership] = useState<ActiveMembership | null>(null);
+  const [rows, setRows] = useState<LiveAuditLogRow[]>([]);
+  const [loading, setLoading] = useState<boolean>(true);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-const ACTION_LABELS: Record<AuditActionCategory, string> = {
-  role_permissions_updated: "Cambio de permisos de rol",
-  remission_converted_to_sale: "Remisión convertida a venta",
-  inventory_adjustment: "Ajuste / merma de inventario",
-  cash_shift_closed: "Cierre de turno de caja",
-  privacy_deletion_requested: "Solicitud de privacidad / eliminación",
-  dian_config_updated: "Cambio en configuración electrónica",
-};
+  const loadData = useCallback(async () => {
+    setLoading(true);
+    setErrorMsg(null);
 
-export default function AuditoriaPage() {
-  const permissions = DEFAULT_ROLE_TEMPLATES.admin;
-  const canAudit =
-    hasPermission(permissions, "can_manage_users_roles") ||
-    hasPermission(permissions, "can_manage_privacy_requests");
+    const supabase = getSupabaseClient();
+    if (!supabase) {
+      setErrorMsg("Supabase no está configurado en .env.local.");
+      setLoading(false);
+      return;
+    }
 
-  const [actionFilter, setActionFilter] = useState<string>("all");
+    const { user } = await getCurrentSessionAndUser();
+    if (!user) {
+      setErrorMsg("Inicia sesión en el panel principal para consultar la bitácora.");
+      setLoading(false);
+      return;
+    }
 
-  if (!canAudit) {
-    return (
-      <main className="mx-auto max-w-4xl p-4 text-slate-900">
-        <p role="alert" className="text-sm font-semibold text-red-800">
-          Tu rol actual no tiene permiso para consultar la bitácora de auditoría.
-        </p>
-      </main>
-    );
-  }
+    const { membership: active, error: memErr } = await getActiveMembership(user.id);
+    if (memErr || !active) {
+      setErrorMsg(memErr ?? "No se encontró membresía activa.");
+      setLoading(false);
+      return;
+    }
 
-  const visibleLogs = SAMPLE_AUDIT_LOGS.filter((log) =>
-    actionFilter === "all" ? true : log.action === actionFilter
-  );
+    setMembership(active);
+    const { rows: logs, error } = await fetchAuditLogs(active.tenant_id);
+    if (error) {
+      setErrorMsg(`Error cargando auditoría: ${error}`);
+      setRows([]);
+    } else {
+      setRows(logs);
+    }
+
+    setLoading(false);
+  }, []);
+
+  useEffect(() => {
+    loadData();
+  }, [loadData]);
 
   return (
-    <main className="mx-auto max-w-5xl p-4 text-slate-900">
-      <header className="mb-4 flex flex-wrap items-center justify-between gap-3 border-b border-slate-300 pb-3">
+    <main className="mx-auto max-w-6xl p-4 text-slate-900">
+      <header className="mb-4 flex flex-wrap items-center justify-between gap-2 border-b border-slate-300 pb-3">
         <div>
-          <h1 className="text-xl font-bold">TradePOS — Bitácora de Auditoría</h1>
+          <Link href="/" className="text-xs underline">
+            ← Volver al panel
+          </Link>
+          <h1 className="mt-1 text-xl font-bold">Bitácora de Auditoría</h1>
           <p className="text-xs text-slate-700">
-            Registro trazable de acciones críticas por comercio sin almacenar datos personales
-            innecesarios.
+            Cierres de caja, cambios de permisos, solicitudes de privacidad y acciones críticas.
           </p>
         </div>
-
-        <div>
-          <label htmlFor="audit-filter" className="mr-2 text-xs font-semibold">
-            Evento:
-          </label>
-          <select
-            id="audit-filter"
-            value={actionFilter}
-            onChange={(e) => setActionFilter(e.target.value)}
-            className="rounded border border-slate-400 bg-white px-2.5 py-1.5 text-xs focus:outline focus:outline-2"
-          >
-            <option value="all">Todos los eventos</option>
-            {Object.entries(ACTION_LABELS).map(([key, label]) => (
-              <option key={key} value={key}>
-                {label}
-              </option>
-            ))}
-          </select>
-        </div>
+        <button
+          type="button"
+          onClick={loadData}
+          disabled={loading}
+          className="rounded border border-slate-900 bg-white px-3 py-1.5 text-xs font-semibold hover:bg-slate-100 disabled:opacity-50"
+        >
+          {loading ? "Actualizando..." : "Refrescar"}
+        </button>
       </header>
 
-      <div className="overflow-x-auto rounded-lg border border-slate-300 bg-white">
-        <table className="w-full border-collapse text-left text-xs">
-          <thead className="border-b border-slate-300 bg-slate-100 text-slate-900">
+      {errorMsg && (
+        <p role="alert" className="mb-4 text-xs font-semibold text-red-800">
+          {errorMsg}
+        </p>
+      )}
+
+      <div className="overflow-x-auto">
+        <table className="w-full border-collapse border border-slate-300 bg-white text-left text-xs">
+          <thead className="bg-slate-100">
             <tr>
-              <th scope="col" className="px-3 py-2 font-semibold">Fecha (UTC)</th>
-              <th scope="col" className="px-3 py-2 font-semibold">Evento</th>
-              <th scope="col" className="px-3 py-2 font-semibold">Responsable</th>
-              <th scope="col" className="px-3 py-2 font-semibold">Referencia</th>
-              <th scope="col" className="px-3 py-2 font-semibold">Detalle</th>
+              <th className="border border-slate-300 p-2">Fecha</th>
+              <th className="border border-slate-300 p-2">Acción</th>
+              <th className="border border-slate-300 p-2">Entidad</th>
+              <th className="border border-slate-300 p-2">Detalle</th>
             </tr>
           </thead>
-          <tbody className="divide-y divide-slate-200">
-            {visibleLogs.map((log) => (
-              <tr key={log.id}>
-                <td className="whitespace-nowrap px-3 py-2 text-slate-700">
-                  {log.createdAt.replace("T", " ").slice(0, 19)}
+          <tbody>
+            {rows.length === 0 ? (
+              <tr>
+                <td colSpan={4} className="border border-slate-300 p-4 text-center text-slate-600">
+                  {loading
+                    ? "Cargando registros..."
+                    : `Sin registros de auditoría para ${membership?.tenant_name ?? "este comercio"}.`}
                 </td>
-                <td className="px-3 py-2 font-medium">
-                  {ACTION_LABELS[log.action]}
-                </td>
-                <td className="px-3 py-2">{log.actorLabel}</td>
-                <td className="whitespace-nowrap px-3 py-2 font-mono text-slate-700">
-                  {log.entityType}:{log.entityId}
-                </td>
-                <td className="px-3 py-2 text-slate-800">{log.summary}</td>
               </tr>
-            ))}
+            ) : (
+              rows.map((r) => (
+                <tr key={r.id}>
+                  <td className="border border-slate-300 p-2 whitespace-nowrap">
+                    {new Date(r.createdAt).toLocaleString("es-CO")}
+                  </td>
+                  <td className="border border-slate-300 p-2 font-mono font-semibold">{r.action}</td>
+                  <td className="border border-slate-300 p-2">{r.entityType ?? "—"}</td>
+                  <td className="border border-slate-300 p-2 font-mono text-[11px]">
+                    {r.metadata ? JSON.stringify(r.metadata) : "—"}
+                  </td>
+                </tr>
+              ))
+            )}
           </tbody>
         </table>
       </div>
