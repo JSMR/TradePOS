@@ -1,344 +1,425 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
 import { DEFAULT_ROLE_TEMPLATES, hasPermission } from "../../features/auth-rbac/permissions";
-import { parseNonNegativeNumber, parsePositiveNumber, sanitizeSingleLineText } from "../../features/shared/validators";
-import { AuditLogEntry, createAuditEntry } from "../../features/audit/auditLog";
+import {
+  calculateShiftSummary,
+  PettyCashOutflow,
+  ShiftPaymentEntry,
+} from "../../features/pos/cashRegisterShift";
+import {
+  ActiveMembership,
+  getActiveMembership,
+  getCurrentSessionAndUser,
+} from "../../lib/authSession";
+import { fetchShiftPayments, recordShiftAuditLog } from "../../lib/cashRegisterService";
+import { getSupabaseClient } from "../../lib/supabaseClient";
 
-type CashMovement = {
-  id: string;
-  type: "cash_in" | "cash_out";
-  amount: number;
-  note: string;
-};
+const DEMO_SHIFT_PAYMENTS: ShiftPaymentEntry[] = [
+  { method: "cash", amount: 145000 },
+  { method: "transfer", amount: 82000 },
+  { method: "card", amount: 64000 },
+  { method: "digital_wallet", amount: 35000 },
+];
 
 export default function CajaPage() {
   const permissions = DEFAULT_ROLE_TEMPLATES.admin;
-  const canManageCash = hasPermission(permissions, "can_manage_branches_and_cash");
+  const canOperateCash =
+    hasPermission(permissions, "can_sell") ||
+    hasPermission(permissions, "can_manage_branches_and_cash");
 
+  const [membership, setMembership] = useState<ActiveMembership | null>(null);
+  const [userId, setUserId] = useState<string | null>(null);
+  const [isLiveMode, setIsLiveMode] = useState<boolean>(false);
+  const [loadingSession, setLoadingSession] = useState<boolean>(true);
+  const [closingShift, setClosingShift] = useState<boolean>(false);
+
+  const [shiftPayments, setShiftPayments] = useState<ShiftPaymentEntry[]>(DEMO_SHIFT_PAYMENTS);
   const [shiftOpen, setShiftOpen] = useState<boolean>(true);
-  const [cashRegisterName, setCashRegisterName] = useState<string>("Caja Principal — Sede Centro");
   const [openingCashInput, setOpeningCashInput] = useState<string>("100000");
+  const [outflows, setOutflows] = useState<PettyCashOutflow[]>([]);
+  const [outflowAmount, setOutflowAmount] = useState<string>("");
+  const [outflowReason, setOutflowReason] = useState<string>("");
+  const [countedCashInput, setCountedCashInput] = useState<string>("");
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
-  const [movements, setMovements] = useState<CashMovement[]>([
-    { id: "mov-1", type: "cash_in", amount: 85000, note: "Ventas en efectivo turno mañana" },
-    { id: "mov-2", type: "cash_out", amount: 12000, note: "Bolsas y suministros menores" },
-  ]);
+  const loadSessionAndPayments = useCallback(async () => {
+    setLoadingSession(true);
+    setErrorMessage(null);
 
-  const [movType, setMovType] = useState<"cash_in" | "cash_out">("cash_out");
-  const [movAmountInput, setMovAmountInput] = useState<string>("");
-  const [movNoteInput, setMovNoteInput] = useState<string>("");
+    const supabase = getSupabaseClient();
+    if (!supabase) {
+      setIsLiveMode(false);
+      setMembership(null);
+      setUserId(null);
+      setShiftPayments(DEMO_SHIFT_PAYMENTS);
+      setLoadingSession(false);
+      return;
+    }
 
-  const [countedCashInput, setCountedCashInput] = useState<string>("173000");
-  const [lastAuditEvent, setLastAuditEvent] = useState<AuditLogEntry | null>(null);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [statusMsg, setStatusMsg] = useState<string | null>(null);
+    const { user } = await getCurrentSessionAndUser();
+    if (!user) {
+      setIsLiveMode(false);
+      setMembership(null);
+      setUserId(null);
+      setShiftPayments([]);
+      setErrorMessage("Inicia sesión en el panel principal para consultar la caja en vivo.");
+      setLoadingSession(false);
+      return;
+    }
 
-  const openingCash = parseNonNegativeNumber(openingCashInput) ?? 0;
+    setUserId(user.id);
+    const { membership: activeMembership, error: membershipError } = await getActiveMembership(
+      user.id
+    );
 
-  const totalCashIn = movements
-    .filter((m) => m.type === "cash_in")
-    .reduce((acc, m) => acc + m.amount, 0);
+    if (membershipError || !activeMembership) {
+      setIsLiveMode(false);
+      setMembership(null);
+      setShiftPayments([]);
+      setErrorMessage(membershipError ?? "No se encontró una membresía activa.");
+      setLoadingSession(false);
+      return;
+    }
 
-  const totalCashOut = movements
-    .filter((m) => m.type === "cash_out")
-    .reduce((acc, m) => acc + m.amount, 0);
+    setMembership(activeMembership);
+    setIsLiveMode(true);
 
-  const expectedCash = openingCash + totalCashIn - totalCashOut;
-  const countedCash = parseNonNegativeNumber(countedCashInput) ?? 0;
-  const cashDifference = countedCash - expectedCash;
+    const startOfDay = new Date();
+    startOfDay.setHours(0, 0, 0, 0);
 
-  const handleOpenShift = (e: React.FormEvent) => {
+    const { payments, error: paymentsError } = await fetchShiftPayments({
+      tenantId: activeMembership.tenant_id,
+      branchId: activeMembership.default_branch_id,
+      sinceIso: startOfDay.toISOString(),
+    });
+
+    if (paymentsError) {
+      setErrorMessage(`Error cargando cobros del turno: ${paymentsError}`);
+      setShiftPayments([]);
+    } else {
+      setShiftPayments(payments);
+    }
+
+    setLoadingSession(false);
+  }, []);
+
+  useEffect(() => {
+    loadSessionAndPayments();
+
+    const supabase = getSupabaseClient();
+    if (!supabase) return;
+
+    const { data: authListener } = supabase.auth.onAuthStateChange(() => {
+      loadSessionAndPayments();
+    });
+
+    return () => {
+      authListener.subscription.unsubscribe();
+    };
+  }, [loadSessionAndPayments]);
+
+  const openingCash = Math.max(0, Number(openingCashInput) || 0);
+  const parsedCountedCash =
+    countedCashInput.trim() === "" ? null : Math.max(0, Number(countedCashInput) || 0);
+
+  const summary = calculateShiftSummary({
+    openingCash,
+    payments: shiftPayments,
+    pettyCashOutflows: outflows,
+    countedCash: parsedCountedCash,
+  });
+
+  const handleAddOutflow = async (e: React.FormEvent) => {
     e.preventDefault();
-    setErrorMsg(null);
-    setStatusMsg(null);
+    setErrorMessage(null);
+    setStatusMessage(null);
 
-    if (!canManageCash) {
-      setErrorMsg("Tu rol no tiene permiso para operar o abrir turnos de caja.");
+    if (!canOperateCash) {
+      setErrorMessage("Tu rol no tiene permiso para registrar movimientos de caja.");
       return;
     }
 
-    const validBase = parseNonNegativeNumber(openingCashInput);
-    if (validBase === null) {
-      setErrorMsg("Ingresa una base inicial válida (0 o mayor).");
+    const amount = Number(outflowAmount);
+    if (!Number.isFinite(amount) || amount <= 0) {
+      setErrorMessage("Ingresa un monto válido mayor a cero para la salida de caja.");
+      return;
+    }
+    if (!outflowReason.trim()) {
+      setErrorMessage("Describe el motivo de la salida menor de caja.");
       return;
     }
 
-    setMovements([]);
-    setShiftOpen(true);
-    setStatusMsg(`Turno abierto en "${sanitizeSingleLineText(cashRegisterName)}" con base de $${validBase.toLocaleString("es-CO")}.`);
+    const nextOutflow: PettyCashOutflow = { amount, reason: outflowReason.trim() };
+    setOutflows((prev) => [...prev, nextOutflow]);
+
+    if (isLiveMode && membership) {
+      const { error } = await recordShiftAuditLog({
+        tenantId: membership.tenant_id,
+        userId,
+        action: "petty_cash_outflow",
+        payload: {
+          branch_id: membership.default_branch_id,
+          amount: nextOutflow.amount,
+          reason: nextOutflow.reason,
+        },
+      });
+      if (error) {
+        setErrorMessage(`Salida agregada en vista, pero falló auditoría: ${error}`);
+      }
+    }
+
+    setOutflowAmount("");
+    setOutflowReason("");
+    setStatusMessage("Salida menor de caja registrada en el turno.");
   };
 
-  const handleAddMovement = (e: React.FormEvent) => {
+  const handleCloseShift = async (e: React.FormEvent) => {
     e.preventDefault();
-    setErrorMsg(null);
-    setStatusMsg(null);
+    setErrorMessage(null);
+    setStatusMessage(null);
 
-    if (!canManageCash) {
-      setErrorMsg("Tu rol no tiene permiso para registrar movimientos de caja.");
+    if (!canOperateCash) {
+      setErrorMessage("Tu rol no tiene permiso para cerrar turnos de caja.");
       return;
     }
 
-    if (!shiftOpen) {
-      setErrorMsg("El turno está cerrado. Abre un nuevo turno para registrar movimientos.");
+    if (parsedCountedCash === null) {
+      setErrorMessage("Ingresa el valor del efectivo contado físicamente antes de cerrar el turno.");
       return;
     }
 
-    const amount = parsePositiveNumber(movAmountInput);
-    if (amount === null) {
-      setErrorMsg("Ingresa un monto válido mayor que cero.");
-      return;
-    }
+    if (isLiveMode && membership) {
+      setClosingShift(true);
+      const { error } = await recordShiftAuditLog({
+        tenantId: membership.tenant_id,
+        userId,
+        action: "shift_close",
+        payload: {
+          branch_id: membership.default_branch_id,
+          opening_cash: openingCash,
+          expected_cash: summary.expectedCashInDrawer,
+          counted_cash: parsedCountedCash,
+          cash_difference: summary.cashDifference,
+          outflows_total: summary.pettyCashOutflowsTotal,
+        },
+      });
+      setClosingShift(false);
 
-    const cleanNote = sanitizeSingleLineText(movNoteInput) || (movType === "cash_in" ? "Ingreso de efectivo" : "Salida de efectivo");
-
-    setMovements((prev) => [
-      ...prev,
-      {
-        id: `mov-${Date.now()}`,
-        type: movType,
-        amount,
-        note: cleanNote,
-      },
-    ]);
-
-    setMovAmountInput("");
-    setMovNoteInput("");
-    setStatusMsg("Movimiento registrado en el turno actual.");
-  };
-
-  const handleCloseShift = (e: React.FormEvent) => {
-    e.preventDefault();
-    setErrorMsg(null);
-    setStatusMsg(null);
-
-    if (!canManageCash) {
-      setErrorMsg("Tu rol no tiene permiso para cerrar turnos de caja.");
-      return;
-    }
-
-    const validCount = parseNonNegativeNumber(countedCashInput);
-    if (validCount === null) {
-      setErrorMsg("Ingresa un conteo de efectivo válido para el cierre.");
-      return;
+      if (error) {
+        setErrorMessage(`No se pudo registrar el cierre en auditoría: ${error}`);
+        return;
+      }
     }
 
     setShiftOpen(false);
-    const auditEntry = createAuditEntry({
-      tenantId: "tenant-piloto",
-      actorLabel: "Responsable Caja",
-      action: "cash_shift_closed",
-      entityType: "cash_registers",
-      entityId: sanitizeSingleLineText(cashRegisterName) || "caja-principal",
-      summary: `Cierre de turno: esperado $${expectedCash.toLocaleString("es-CO")}, contado $${validCount.toLocaleString("es-CO")}, diferencia $${cashDifference.toLocaleString("es-CO")}.`,
-    });
-    setLastAuditEvent(auditEntry);
-    setStatusMsg("Turno cerrado y arqueo registrado.");
+    setStatusMessage("Turno cerrado y arqueo guardado en la bitácora del comercio.");
   };
 
   return (
     <main className="mx-auto max-w-5xl p-4 text-slate-900">
-      <header className="mb-4 flex flex-wrap items-center justify-between gap-3 border-b border-slate-300 pb-3">
+      <header className="mb-4 flex flex-wrap items-center justify-between gap-2 border-b border-slate-300 pb-3">
         <div>
-          <h1 className="text-xl font-bold">TradePOS — Caja y Cierre de Turno</h1>
+          <h1 className="text-xl font-bold">TradePOS — Control de Caja y Cierre de Turno</h1>
           <p className="text-xs text-slate-700">
-            Control de base inicial, ingresos/salidas de efectivo y arqueo al cerrar turno.
+            Sede: {membership?.branch_name ?? "Puesto Principal"} · Estado:{" "}
+            <strong className="font-semibold">
+              {shiftOpen ? "Turno abierto" : "Turno cerrado"}
+            </strong>
           </p>
         </div>
 
         <span
-          className={`rounded px-3 py-1 text-xs font-semibold ${
-            shiftOpen ? "bg-emerald-100 text-emerald-900" : "bg-slate-200 text-slate-800"
+          className={`rounded px-2.5 py-1 text-xs font-semibold ${
+            isLiveMode ? "bg-emerald-100 text-emerald-900" : "bg-slate-200 text-slate-800"
           }`}
         >
-          Estado del turno: {shiftOpen ? "Abierto" : "Cerrado"}
+          {loadingSession
+            ? "Verificando sesión..."
+            : isLiveMode
+              ? `Supabase activo · ${membership?.tenant_name ?? "Comercio"}`
+              : "Modo local / sin sesión activa"}
         </span>
       </header>
 
-      {errorMsg && (
-        <p role="alert" className="mb-4 text-xs font-semibold text-red-800">
-          {errorMsg}
-        </p>
-      )}
-      {statusMsg && (
-        <p role="status" className="mb-4 text-xs font-semibold text-emerald-900">
-          {statusMsg}
-        </p>
-      )}
-
       <div className="grid gap-6 md:grid-cols-12">
-        {/* Columna izquierda: Apertura y movimientos */}
-        <section aria-label="Apertura y movimientos de caja" className="space-y-4 md:col-span-6">
-          <form
-            onSubmit={handleOpenShift}
-            noValidate
-            className="space-y-3 rounded-lg border border-slate-300 bg-white p-4"
-          >
-            <h2 className="text-base font-semibold">Apertura de turno</h2>
-
-            <div>
-              <label htmlFor="cash-register-name" className="block text-xs font-semibold">
-                Caja o puesto
-              </label>
-              <input
-                id="cash-register-name"
-                type="text"
-                value={cashRegisterName}
-                onChange={(e) => setCashRegisterName(e.target.value)}
-                className="mt-1 w-full rounded border border-slate-400 bg-white px-3 py-1.5 text-xs focus:outline focus:outline-2"
-              />
-            </div>
-
-            <div>
-              <label htmlFor="opening-cash" className="block text-xs font-semibold">
-                Base inicial de efectivo
-              </label>
-              <input
-                id="opening-cash"
-                type="number"
-                min="0"
-                step="any"
-                value={openingCashInput}
-                onChange={(e) => setOpeningCashInput(e.target.value)}
-                className="mt-1 w-full rounded border border-slate-400 bg-white px-3 py-1.5 text-sm focus:outline focus:outline-2"
-              />
-            </div>
-
-            <button
-              type="submit"
-              className="rounded border border-slate-900 bg-white px-3.5 py-1.5 text-xs font-semibold text-slate-900 hover:bg-slate-100 focus:outline focus:outline-2 focus:outline-offset-2"
-            >
-              {shiftOpen ? "Reiniciar / Abrir nuevo turno" : "Abrir turno"}
-            </button>
-          </form>
-
-          <form
-            onSubmit={handleAddMovement}
-            noValidate
-            className="space-y-3 rounded-lg border border-slate-300 bg-white p-4"
-          >
-            <h2 className="text-base font-semibold">Movimiento de efectivo en turno</h2>
-
-            <div className="grid gap-2 sm:grid-cols-2">
-              <div>
-                <label htmlFor="mov-type" className="block text-xs font-semibold">
-                  Tipo
-                </label>
-                <select
-                  id="mov-type"
-                  value={movType}
-                  onChange={(e) => setMovType(e.target.value as "cash_in" | "cash_out")}
-                  className="mt-1 w-full rounded border border-slate-400 bg-white px-2.5 py-1.5 text-xs focus:outline focus:outline-2"
-                >
-                  <option value="cash_out">Salida de efectivo / gasto menor</option>
-                  <option value="cash_in">Entrada de efectivo</option>
-                </select>
-              </div>
-
-              <div>
-                <label htmlFor="mov-amount" className="block text-xs font-semibold">
-                  Monto
-                </label>
-                <input
-                  id="mov-amount"
-                  type="number"
-                  min="0"
-                  step="any"
-                  value={movAmountInput}
-                  onChange={(e) => setMovAmountInput(e.target.value)}
-                  className="mt-1 w-full rounded border border-slate-400 bg-white px-3 py-1.5 text-sm focus:outline focus:outline-2"
-                />
-              </div>
-            </div>
-
-            <div>
-              <label htmlFor="mov-note" className="block text-xs font-semibold">
-                Concepto o detalle
-              </label>
-              <input
-                id="mov-note"
-                type="text"
-                value={movNoteInput}
-                onChange={(e) => setMovNoteInput(e.target.value)}
-                placeholder="Ej. Pago domiciliario o cambio"
-                className="mt-1 w-full rounded border border-slate-400 bg-white px-3 py-1.5 text-xs focus:outline focus:outline-2"
-              />
-            </div>
-
-            <button
-              type="submit"
-              className="rounded bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 focus:outline focus:outline-2 focus:outline-offset-2"
-            >
-              Registrar movimiento
-            </button>
-          </form>
-        </section>
-
-        {/* Columna derecha: Resumen y cierre de turno */}
-        <section aria-label="Arqueo y cierre de turno" className="space-y-4 md:col-span-6">
-          <div className="space-y-2 rounded-lg border border-slate-300 bg-white p-4 text-xs">
-            <h2 className="text-base font-semibold">Resumen del turno</h2>
-            <p className="flex justify-between">
-              <span>Base inicial:</span>
-              <strong>${openingCash.toLocaleString("es-CO")}</strong>
-            </p>
-            <p className="flex justify-between">
-              <span>Entradas de efectivo:</span>
-              <strong>+${totalCashIn.toLocaleString("es-CO")}</strong>
-            </p>
-            <p className="flex justify-between">
-              <span>Salidas de efectivo:</span>
-              <strong>-${totalCashOut.toLocaleString("es-CO")}</strong>
-            </p>
-            <p className="flex justify-between border-t border-slate-200 pt-2 text-sm">
-              <span>Efectivo esperado en caja:</span>
-              <strong>${expectedCash.toLocaleString("es-CO")}</strong>
-            </p>
+        <section aria-label="Movimientos del turno" className="space-y-5 md:col-span-6">
+          <div className="rounded-lg border border-slate-300 bg-white p-4">
+            <h2 className="text-base font-semibold">1. Base inicial del turno</h2>
+            <label htmlFor="opening-cash" className="mt-2 block text-xs font-semibold">
+              Efectivo inicial en caja (COP)
+            </label>
+            <input
+              id="opening-cash"
+              type="number"
+              min="0"
+              step="100"
+              disabled={!shiftOpen}
+              value={openingCashInput}
+              onChange={(e) => setOpeningCashInput(e.target.value)}
+              className="mt-1 w-full rounded border border-slate-400 bg-white px-3 py-2 text-sm disabled:bg-slate-100 focus:outline focus:outline-2"
+            />
           </div>
 
-          <form
-            onSubmit={handleCloseShift}
-            noValidate
-            className="space-y-3 rounded-lg border border-slate-300 bg-white p-4"
-          >
-            <h2 className="text-base font-semibold">Arqueo y cierre</h2>
+          <div className="rounded-lg border border-slate-300 bg-white p-4">
+            <h2 className="text-base font-semibold">2. Salidas menores de caja</h2>
+            <p className="mt-1 text-xs text-slate-700">
+              Registra gastos menores pagados con efectivo de caja para mantener el cuadre exacto.
+            </p>
 
+            <form onSubmit={handleAddOutflow} noValidate className="mt-3 space-y-3">
+              <div>
+                <label htmlFor="outflow-amount" className="block text-xs font-semibold">
+                  Monto salida (COP)
+                </label>
+                <input
+                  id="outflow-amount"
+                  type="number"
+                  min="1"
+                  step="100"
+                  disabled={!shiftOpen}
+                  value={outflowAmount}
+                  onChange={(e) => setOutflowAmount(e.target.value)}
+                  className="mt-1 w-full rounded border border-slate-400 bg-white px-3 py-1.5 text-sm disabled:bg-slate-100 focus:outline focus:outline-2"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="outflow-reason" className="block text-xs font-semibold">
+                  Motivo / soporte
+                </label>
+                <input
+                  id="outflow-reason"
+                  type="text"
+                  disabled={!shiftOpen}
+                  value={outflowReason}
+                  onChange={(e) => setOutflowReason(e.target.value)}
+                  placeholder="Ej. Compra de bolsas, pago domicilio..."
+                  className="mt-1 w-full rounded border border-slate-400 bg-white px-3 py-1.5 text-sm disabled:bg-slate-100 focus:outline focus:outline-2"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={!shiftOpen}
+                className="rounded border border-slate-900 bg-white px-3 py-1.5 text-xs font-semibold text-slate-900 hover:bg-slate-100 disabled:opacity-50 focus:outline focus:outline-2 focus:outline-offset-2"
+              >
+                Agregar salida menor
+              </button>
+            </form>
+
+            {outflows.length > 0 && (
+              <ul className="mt-4 divide-y divide-slate-200 border-t border-slate-200 pt-2 text-xs">
+                {outflows.map((item, idx) => (
+                  <li key={`${item.reason}-${idx}`} className="flex justify-between py-1.5">
+                    <span>{item.reason}</span>
+                    <span className="font-semibold">-${item.amount.toLocaleString("es-CO")}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        </section>
+
+        <section
+          aria-label="Resumen y cierre de turno"
+          className="rounded-lg border border-slate-300 bg-white p-4 md:col-span-6"
+        >
+          <h2 className="text-base font-semibold">3. Resumen del turno y arqueo</h2>
+
+          <dl className="mt-3 space-y-1.5 border-b border-slate-300 pb-3 text-xs">
+            <div className="flex justify-between">
+              <dt>Base inicial:</dt>
+              <dd>${summary.openingCash.toLocaleString("es-CO")}</dd>
+            </div>
+            <div className="flex justify-between">
+              <dt>Ventas en efectivo:</dt>
+              <dd>${summary.totalsByMethod.cash.toLocaleString("es-CO")}</dd>
+            </div>
+            <div className="flex justify-between">
+              <dt>Transferencias:</dt>
+              <dd>${summary.totalsByMethod.transfer.toLocaleString("es-CO")}</dd>
+            </div>
+            <div className="flex justify-between">
+              <dt>Tarjeta / Datáfono:</dt>
+              <dd>${summary.totalsByMethod.card.toLocaleString("es-CO")}</dd>
+            </div>
+            <div className="flex justify-between">
+              <dt>Billeteras digitales:</dt>
+              <dd>${summary.totalsByMethod.digital_wallet.toLocaleString("es-CO")}</dd>
+            </div>
+            <div className="flex justify-between">
+              <dt>Crédito / Fiado:</dt>
+              <dd>${summary.totalsByMethod.credit.toLocaleString("es-CO")}</dd>
+            </div>
+            <div className="flex justify-between text-red-900">
+              <dt>Salidas menores de caja:</dt>
+              <dd>-${summary.pettyCashOutflowsTotal.toLocaleString("es-CO")}</dd>
+            </div>
+            <div className="flex justify-between border-t border-slate-200 pt-2 text-sm font-bold">
+              <dt>Efectivo esperado en gaveta:</dt>
+              <dd>${summary.expectedCashInDrawer.toLocaleString("es-CO")}</dd>
+            </div>
+          </dl>
+
+          <form onSubmit={handleCloseShift} noValidate className="mt-4 space-y-3">
             <div>
               <label htmlFor="counted-cash" className="block text-xs font-semibold">
-                Efectivo contado físicamente
+                Efectivo contado físicamente al cierre (COP)
               </label>
               <input
                 id="counted-cash"
                 type="number"
                 min="0"
-                step="any"
+                step="100"
+                disabled={!shiftOpen || closingShift}
                 value={countedCashInput}
                 onChange={(e) => setCountedCashInput(e.target.value)}
-                className="mt-1 w-full rounded border border-slate-400 bg-white px-3 py-1.5 text-sm focus:outline focus:outline-2"
+                placeholder="Ingresa el conteo real de billetes y monedas"
+                className="mt-1 w-full rounded border border-slate-400 bg-white px-3 py-2 text-sm disabled:bg-slate-100 focus:outline focus:outline-2"
               />
             </div>
 
-            <p className="text-xs text-slate-800">
-              Diferencia (contado vs. esperado):{" "}
-              <strong>
-                {cashDifference >= 0 ? "+" : ""}${cashDifference.toLocaleString("es-CO")}
-              </strong>
-            </p>
+            {summary.cashDifference !== null && (
+              <div className="rounded border border-slate-300 bg-slate-50 p-2.5 text-xs">
+                <span className="font-semibold">Diferencia de arqueo: </span>
+                <span
+                  className={
+                    summary.cashDifference === 0
+                      ? "font-bold text-emerald-900"
+                      : summary.cashDifference > 0
+                        ? "font-bold text-slate-900"
+                        : "font-bold text-red-800"
+                  }
+                >
+                  {summary.cashDifference === 0
+                    ? "$0 (Caja cuadrada)"
+                    : summary.cashDifference > 0
+                      ? `+$${summary.cashDifference.toLocaleString("es-CO")} (Sobrante)`
+                      : `-$${Math.abs(summary.cashDifference).toLocaleString("es-CO")} (Faltante)`}
+                </span>
+              </div>
+            )}
 
             <button
               type="submit"
-              disabled={!shiftOpen}
-              className="w-full rounded bg-slate-900 px-4 py-2 text-sm font-semibold text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50 focus:outline focus:outline-2 focus:outline-offset-2"
+              disabled={!shiftOpen || closingShift}
+              className="w-full rounded bg-slate-900 px-4 py-2 text-sm font-semibold text-white hover:bg-slate-800 disabled:opacity-50 focus:outline focus:outline-2 focus:outline-offset-2"
             >
-              {shiftOpen ? "Cerrar turno y registrar arqueo" : "Turno ya cerrado"}
+              {closingShift ? "Guardando cierre..." : "Cerrar turno y guardar arqueo"}
             </button>
           </form>
 
-          {lastAuditEvent && (
-            <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs text-slate-800">
-              <p className="font-semibold">Último cierre auditado:</p>
-              <p className="mt-1">{lastAuditEvent.summary}</p>
-            </div>
+          {errorMessage && (
+            <p role="alert" className="mt-3 text-xs font-semibold text-red-800">
+              {errorMessage}
+            </p>
+          )}
+          {statusMessage && (
+            <p role="status" className="mt-3 text-xs font-semibold text-emerald-900">
+              {statusMessage}
+            </p>
           )}
         </section>
       </div>
