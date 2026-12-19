@@ -201,7 +201,7 @@ export async function fetchCustomersMinimal(
 
   const { data, error } = await supabase
     .from("customers")
-    .select("id, full_name, email, phone, marketing_consent, created_at")
+    .select("id, full_name, email, phone, marketing_opt_in, created_at")
     .eq("tenant_id", tenantId)
     .order("created_at", { ascending: false });
 
@@ -213,7 +213,7 @@ export async function fetchCustomersMinimal(
       fullName: c.full_name ?? null,
       email: c.email ?? null,
       phone: c.phone ?? null,
-      marketingConsent: Boolean(c.marketing_consent),
+      marketingConsent: Boolean(c.marketing_opt_in),
       createdAt: c.created_at,
     })),
     error: null,
@@ -232,10 +232,11 @@ export async function createCustomerMinimal(params: {
 
   const { error } = await supabase.from("customers").insert({
     tenant_id: params.tenantId,
-    full_name: params.fullName.trim() || null,
+    full_name: params.fullName.trim(),
     email: params.email?.trim() || null,
     phone: params.phone?.trim() || null,
-    marketing_consent: params.marketingConsent, // Sin premarcar en UI
+    marketing_opt_in: params.marketingConsent,
+    marketing_opt_in_at: params.marketingConsent ? new Date().toISOString() : null,
   });
 
   return { error: error?.message ?? null };
