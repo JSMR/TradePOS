@@ -1,6 +1,7 @@
 "use client";
 
 import React from "react";
+import { AuthSessionCard } from "../components/AuthSessionCard";
 import { DEFAULT_ROLE_TEMPLATES, hasPermission, PermissionKey } from "../features/auth-rbac/permissions";
 import { getSupabaseRuntimeConfig } from "../lib/supabaseClient";
 
@@ -87,6 +88,10 @@ export default function AppHomePage() {
           </span>
         </div>
       </header>
+
+      <div className="mt-6">
+        <AuthSessionCard />
+      </div>
 
       <section aria-label="Módulos de TradePOS" className="mt-6">
         <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
